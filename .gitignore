@@ -1,4 +1,6 @@
 /.venv
+/.dorkwright-browser/
+__pycache__/
 /file_links.txt
 **download**
 *.txt

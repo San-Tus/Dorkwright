@@ -5,10 +5,82 @@ import asyncio
 import os
 import re
 from pathlib import Path
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from urllib.parse import (
+    parse_qs,
+    parse_qsl,
+    quote_plus,
+    unquote,
+    urlencode,
+    urljoin,
+    urlparse,
+)
 from playwright.async_api import async_playwright
 import requests
 from tqdm import tqdm
+
+
+async def has_captcha(page) -> bool:
+    """Return True only when the current page is a Google challenge."""
+    parsed_url = urlparse(page.url)
+    hostname = (parsed_url.hostname or "").lower()
+    if hostname == "google.com" or hostname.endswith(".google.com"):
+        if parsed_url.path.startswith("/sorry/"):
+            return True
+
+    return await page.evaluate(
+        """
+        () => {
+            // Ordinary result pages contain CAPTCHA-related scripts, so only
+            // inspect elements which identify an actual challenge page.
+            if (document.querySelector('form#captcha-form')) return true;
+            if (document.querySelector('.g-recaptcha')) return true;
+            if (document.querySelector('[data-sitekey]')) return true;
+            if (document.querySelector('#infoDiv')) return true;
+            if (document.querySelector('iframe[src*="/sorry/"], iframe[src*="recaptcha"]')) return true;
+            return false;
+        }
+        """
+    )
+
+
+async def wait_for_captcha(page) -> None:
+    """Pause until the user has really cleared Google's challenge."""
+    first_prompt = True
+    while await has_captcha(page):
+        print("\n" + "=" * 60)
+        print("CAPTCHA DETECTED!" if first_prompt else "CAPTCHA IS STILL ACTIVE!")
+        print("Please finish the CAPTCHA in the browser window.")
+        print("Press ENTER here when the Google results are visible...")
+        print("=" * 60 + "\n")
+
+        # Keep the asyncio loop responsive while waiting for console input.
+        await asyncio.to_thread(input)
+        await page.wait_for_timeout(1000)
+        first_prompt = False
+
+
+async def resolve_google_result_url(url: str, request_context) -> str | None:
+    """Resolve Google's opaque /goto token without downloading the target file."""
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    is_google_host = hostname == "google.com" or hostname.endswith(".google.com")
+
+    if is_google_host and parsed.path == "/goto":
+        try:
+            response = await request_context.get(
+                url,
+                max_redirects=0,
+                timeout=30000,
+            )
+            if response.status in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location")
+                if location:
+                    return clean_google_url(urljoin(url, location))
+        except Exception as error:
+            print(f"  Could not resolve Google result link: {error}")
+        return None
+
+    return clean_google_url(url)
 
 
 async def extract_file_links(query: str, max_pages: int = 10, delay: int = 3):
@@ -17,13 +89,16 @@ async def extract_file_links(query: str, max_pages: int = 10, delay: int = 3):
     query_filetypes = extract_query_filetypes(query)
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        # Keep cookies and challenge clearance between runs. A fresh temporary
+        # browser context on every run makes Google challenge the script more often.
+        profile_dir = Path(__file__).resolve().parent / ".dorkwright-browser"
+        context = await p.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir),
+            headless=False,
             viewport={"width": 1600, "height": 900},
             locale="en-US",
         )
-        page = await context.new_page()
+        page = context.pages[0] if context.pages else await context.new_page()
 
         for page_num in range(max_pages):
             try:
@@ -61,33 +136,9 @@ async def extract_file_links(query: str, max_pages: int = 10, delay: int = 3):
                 # Wait a bit for dynamic content
                 await page.wait_for_timeout(2000)
 
-                # Check for CAPTCHA — use URL and visible elements, not raw HTML,
-                # because google included CAPTCHA scripts on every bloody results page.
-                current_url = page.url
-                is_captcha = "/sorry/" in current_url or "google.com/sorry" in current_url
-                if not is_captcha:
-                    # Check for visible CAPTCHA challenge elements
-                    is_captcha = await page.evaluate(
-                        """
-                        () => {
-                            // Actual challenge form (not just a script tag)
-                            if (document.querySelector('form#captcha-form')) return true;
-                            if (document.querySelector('.g-recaptcha')) return true;
-                            if (document.querySelector('[data-sitekey]')) return true;
-                            // Google's "unusual traffic" interstitial
-                            if (document.querySelector('#infoDiv')) return true;
-                            return false;
-                        }
-                        """
-                    )
-                if is_captcha:
-                    print("\n" + "=" * 60)
-                    print("CAPTCHA DETECTED!")
-                    print("Please solve the CAPTCHA in the browser window.")
-                    print("Press ENTER here when done...")
-                    print("=" * 60 + "\n")
-                    input()  # Wait for user to press Enter
-                    await page.wait_for_timeout(2000)
+                # Never parse or paginate a challenge page. Pressing ENTER too
+                # early previously made every subsequent page appear empty.
+                await wait_for_captcha(page)
 
                 # Extract links together with nearby result text. Google may show
                 # file results whose destination URL has no extension, e.g.
@@ -125,7 +176,9 @@ async def extract_file_links(query: str, max_pages: int = 10, delay: int = 3):
 
                 # Filter for direct file links and Google-labeled file results
                 for candidate in candidates:
-                    clean_link = clean_google_url(candidate.get("href", ""))
+                    clean_link = await resolve_google_result_url(
+                        candidate.get("href", ""), context.request
+                    )
                     if not clean_link:
                         continue
 
@@ -145,12 +198,30 @@ async def extract_file_links(query: str, max_pages: int = 10, delay: int = 3):
                             file_links.add(clean_link)
                             print(f"  Found: {clean_link}")
 
-                # Check if there's a "Next" button
+                if not candidates:
+                    print(f"  Google returned no links on {page.url}")
+
+                # Check if there's a "Next" button. Google changes the ID from
+                # time to time, so also recognize a forward /search?start= link.
                 has_next = await page.evaluate(
                     """
                     () => {
-                        const nextButton = document.querySelector('a#pnnext');
-                        return nextButton !== null;
+                        if (document.querySelector(
+                            'a#pnnext, a[aria-label="Next page"], a[aria-label="Next"]'
+                        )) return true;
+
+                        const currentStart = Number(
+                            new URL(location.href).searchParams.get('start') || 0
+                        );
+                        return Array.from(document.querySelectorAll('a[href]')).some(a => {
+                            try {
+                                const url = new URL(a.href, location.href);
+                                return url.pathname === '/search'
+                                    && Number(url.searchParams.get('start')) > currentStart;
+                            } catch (_) {
+                                return false;
+                            }
+                        });
                     }
                 """
                 )
@@ -173,31 +244,66 @@ async def extract_file_links(query: str, max_pages: int = 10, delay: int = 3):
                 print(f"Error on page {page_num + 1}: {e}")
                 continue
 
-        await browser.close()
+        await context.close()
 
     return sorted(list(file_links))
 
 
-def clean_google_url(url: str) -> str:
-    # Google often wraps URLs like: /url?q=https://example.com/file.pdf&sa=...
-    if "/url?q=" in url or "/url?url=" in url:
-        parsed = urlparse(url)
-        params = parse_qs(parsed.query)
-        for param in ("q", "url"):
-            if params.get(param):
-                url = params[param][0]
-                break
-
-    # If it's already a direct URL
-    if not url.startswith("http"):
-        return None
-
+def clean_google_url(url: str) -> str | None:
+    """Unwrap a Google result URL and reject Google's own navigation links."""
+    url = url.strip()
     parsed = urlparse(url)
     hostname = (parsed.hostname or "").lower()
-    if hostname == "google.com" or hostname.endswith(".google.com"):
+    is_google_host = hostname == "google.com" or hostname.endswith(".google.com")
+
+    # Parameter order is unstable. Google may put tracking fields before url=.
+    if parsed.path == "/url" and (is_google_host or not hostname):
+        params = parse_qs(parsed.query)
+        target = next(
+            (
+                value
+                for param in ("url", "q")
+                for value in params.get(param, [])
+                if value.startswith(("http://", "https://"))
+            ),
+            None,
+        )
+        if not target:
+            return None
+        url = target
+        parsed = urlparse(url)
+        hostname = (parsed.hostname or "").lower()
+        is_google_host = hostname == "google.com" or hostname.endswith(".google.com")
+
+    if parsed.scheme not in {"http", "https"} or not hostname or is_google_host:
         return None
 
-    return unquote(url)
+    # Remove marketing trackers while preserving functional download parameters.
+    query = urlencode(
+        [
+            (name, value)
+            for name, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if not is_tracking_parameter(name)
+        ],
+        doseq=True,
+    )
+
+    # Preserve percent-encoding; unquoting can introduce spaces/reserved characters.
+    # Text-highlight fragments point to the same downloadable file and otherwise
+    # create duplicate entries in the output.
+    return parsed._replace(query=query, fragment="").geturl()
+
+
+def is_tracking_parameter(name: str) -> bool:
+    name = name.lower()
+    return name.startswith("utm_") or name in {
+        "dclid",
+        "fbclid",
+        "gclid",
+        "gbraid",
+        "msclkid",
+        "wbraid",
+    }
 
 
 def extract_query_filetypes(query: str) -> set[str]:
