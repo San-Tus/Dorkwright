@@ -1,6 +1,7 @@
 /.venv
 /file_links.txt
 **download**
+!/res/imgs/screenshot-extension-download.jpg
 *.txt
-!requirements.txt
 test_**
+/venv

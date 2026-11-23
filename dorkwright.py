@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import os
 import re
+import sys
 from pathlib import Path
 from urllib.parse import urlparse, unquote
 from playwright.async_api import async_playwright
@@ -602,22 +603,22 @@ USAGE EXAMPLES:
 
   Search and save links:
   ─────────────────────────────────────────────────────────────────────────────
-  %(prog)s -q "site:example.com filetype:doc OR filetype:docx OR filetype:dot"
-  %(prog)s -q "site:example.com filetype:pdf" -p 5 -o results.txt
+  uv run %(prog)s -q "site:example.com filetype:doc OR filetype:docx OR filetype:dot"
+  uv run %(prog)s -q "site:example.com filetype:pdf" -p 5 -o results.txt
 
   Search and download immediately:
   ─────────────────────────────────────────────────────────────────────────────
-  %(prog)s -q "site:example.com filetype:doc" --download --download-dir downloads
+  uv run %(prog)s -q "site:example.com filetype:doc" --download --download-dir downloads
 
   Download from existing file:
   ─────────────────────────────────────────────────────────────────────────────
-  %(prog)s --input-file file_links.txt --download-dir my_files
+  uv run %(prog)s --input-file file_links.txt --download-dir my_files
 
   Download with proxy or FlareSolverr (for Cloudflare bypass):
   ─────────────────────────────────────────────────────────────────────────────
-  %(prog)s --input-file file_links.txt --proxy http://127.0.0.1:8080
-  %(prog)s --input-file file_links.txt --flaresolverr http://localhost:8191
-  %(prog)s -q "site:example.com filetype:pdf" --download --flaresolverr http://localhost:8191
+  uv run %(prog)s --input-file file_links.txt --proxy http://127.0.0.1:8080
+  uv run %(prog)s --input-file file_links.txt --flaresolverr http://localhost:8191
+  uv run %(prog)s -q "site:example.com filetype:pdf" --download --flaresolverr http://localhost:8191
 
 ═══════════════════════════════════════════════════════════════════════════════════
         """,
@@ -731,7 +732,7 @@ USAGE EXAMPLES:
         else:
             print(f"\nYou can download all files with:")
             print(
-                f"  python {parser.prog} --input-file {args.output} --download-dir {args.download_dir}"
+                f"  uv run {parser.prog} --input-file {args.output} --download-dir {args.download_dir}"
             )
             print(f"Or with wget:")
             print(f"  wget -i {args.output}")
@@ -740,4 +741,11 @@ USAGE EXAMPLES:
 
 
 if __name__ == "__main__":
+    # Windows redirects stdout using the local code page by default.
+    if (
+        sys.platform == "win32"
+        and not sys.stdout.isatty()
+        and "PYTHONIOENCODING" not in os.environ
+    ):
+        sys.stdout.reconfigure(encoding="utf-8")
     asyncio.run(main())

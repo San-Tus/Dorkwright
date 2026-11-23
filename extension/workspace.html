@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dorkwright</title>
+  <link rel="stylesheet" href="workspace.css">
+  <script type="module" src="workspace.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Dorkwright</h1>
+    <div class="sources">
+      <form id="setup" hidden>
+        <label>Additional pages <input id="limit" type="number" min="0" step="1" value="1" required aria-describedby="page-help"></label>
+        <button id="start">Collect pages</button>
+        <p id="page-help">The current Google results page is included.</p>
+      </form>
+      <button id="import" class="secondary" disabled>Import URL lists…</button>
+      <input type="file" id="files" accept=".txt,text/plain" multiple hidden>
+    </div>
+    <p id="notice" role="status"></p>
+    <section id="review" hidden>
+      <h2 id="query"></h2>
+      <p id="progress"></p>
+      <div class="actions">
+        <button id="source" class="secondary" hidden>Show search tab</button>
+        <button id="pause" class="secondary" hidden>Pause paging</button>
+        <button id="resume" class="secondary" hidden>Resume paging</button>
+      </div>
+      <p><label><input type="checkbox" id="all"> Select all links</label></p>
+      <div id="results"></div>
+      <div class="download-options">
+        <label for="folder">Downloads subfolder</label>
+        <input id="folder" type="text" maxlength="255" placeholder="Downloads" aria-describedby="folder-help">
+        <small id="folder-help">Edit the suggested name, or leave it empty to use Downloads.</small>
+        <label id="quiet-option"><input id="quiet" type="checkbox" checked> Hide Chromium’s download UI during this batch (all windows)</label>
+        <details>
+          <summary>Still seeing Vivaldi’s “Download Complete” notifications?</summary>
+          <p>In Vivaldi, open <strong>Settings → Downloads</strong> and turn off <strong>Notify on Completed Downloads</strong>. This applies to all downloads in this Vivaldi profile. <a href="https://vivaldi.com/blog/tips/tip-699-2/" target="_blank" rel="noopener noreferrer">Vivaldi’s instructions</a></p>
+        </details>
+      </div>
+      <div class="actions">
+        <button id="download">Download selected</button>
+        <button id="export" class="secondary">Export selected as .txt</button>
+        <button id="clear" class="secondary">Clear list</button>
+      </div>
+      <section id="batch" hidden aria-label="Download progress">
+        <strong id="batch-title"></strong>
+        <progress id="batch-bar" aria-label="Overall file download progress"></progress>
+        <p id="batch-count" role="status"></p>
+        <p id="batch-note"></p>
+      </section>
+    </section>
+    <p id="status" role="status"></p>
+  </main>
+</body>
+</html>

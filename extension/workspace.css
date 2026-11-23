@@ -1,0 +1,32 @@
+:root {
+  font: 14px/1.45 system-ui, sans-serif;
+  color: #192a30;
+  background: #f7f9f8;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 32px auto; max-width: 760px; padding: 0 20px; }
+h1 { font-size: 26px; line-height: 1.25; margin: 0 0 14px; }
+p { margin: 9px 0; }
+input, button, .button { font: inherit; }
+button, .button {
+  display: inline-block; background: #11635b; color: white; border: 0;
+  padding: 8px 12px; border-radius: 5px; cursor: pointer; text-decoration: none;
+}
+button:disabled { opacity: .5; cursor: default; }
+button.secondary { background: #e2eae7; color: #263d38; }
+input[type=number] { width: 58px; padding: 6px; margin: 0 7px; }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin: 12px 0 0; }
+#results { max-height: 48vh; overflow-y: auto; margin: 8px 0; }
+.sources { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+#review { margin-top: 24px; }
+.result { display: flex; align-items: baseline; gap: 7px; padding: 7px 0; border-top: 1px solid #d4dfda; }
+.result span { min-width: 0; overflow-wrap: anywhere; }
+.result small { display: block; color: #465e57; }
+[role=status] { color: #39534b; overflow-wrap: anywhere; }
+.download-options { display: grid; justify-items: start; gap: 5px; margin: 16px 0; }
+#folder { width: min(100%, 24rem); padding: 6px 8px; }
+#quiet-option { margin-top: 5px; }
+#batch { margin-top: 16px; padding: 12px; background: #e6efeb; border-radius: 5px; }
+#batch-bar { display: block; width: 100%; height: 14px; accent-color: #11635b; margin-top: 6px; }
+#batch p:empty { display: none; }

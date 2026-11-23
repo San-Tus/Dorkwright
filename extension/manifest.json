@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "102",
+  "name": "Dorkwright",
+  "version": "2.2.1",
+  "description": "Collect search results, import and export URL lists, and download selected files.",
+  "permissions": ["activeTab", "scripting", "storage", "downloads"],
+  "optional_permissions": ["downloads.ui"],
+  "action": { "default_title": "Open Dorkwright for this tab" },
+  "background": { "service_worker": "worker.js", "type": "module" }
+}
