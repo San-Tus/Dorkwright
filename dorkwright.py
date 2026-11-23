@@ -6,30 +6,106 @@ import os
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urlparse, unquote
+from urllib.parse import (
+    parse_qs,
+    parse_qsl,
+    quote_plus,
+    unquote,
+    urlencode,
+    urljoin,
+    urlparse,
+)
 from playwright.async_api import async_playwright
 import requests
 from tqdm import tqdm
 
 
+async def has_captcha(page) -> bool:
+    """Return True only when the current page is a Google challenge."""
+    parsed_url = urlparse(page.url)
+    hostname = (parsed_url.hostname or "").lower()
+    if hostname == "google.com" or hostname.endswith(".google.com"):
+        if parsed_url.path.startswith("/sorry/"):
+            return True
+
+    return await page.evaluate(
+        """
+        () => {
+            // Ordinary result pages contain CAPTCHA-related scripts, so only
+            // inspect elements which identify an actual challenge page.
+            if (document.querySelector('form#captcha-form')) return true;
+            if (document.querySelector('.g-recaptcha')) return true;
+            if (document.querySelector('[data-sitekey]')) return true;
+            if (document.querySelector('#infoDiv')) return true;
+            if (document.querySelector('iframe[src*="/sorry/"], iframe[src*="recaptcha"]')) return true;
+            return false;
+        }
+        """
+    )
+
+
+async def wait_for_captcha(page) -> None:
+    """Pause until the user has really cleared Google's challenge."""
+    first_prompt = True
+    while await has_captcha(page):
+        print("\n" + "=" * 60)
+        print("CAPTCHA DETECTED!" if first_prompt else "CAPTCHA IS STILL ACTIVE!")
+        print("Please finish the CAPTCHA in the browser window.")
+        print("Press ENTER here when the Google results are visible...")
+        print("=" * 60 + "\n")
+
+        # Keep the asyncio loop responsive while waiting for console input.
+        await asyncio.to_thread(input)
+        await page.wait_for_timeout(1000)
+        first_prompt = False
+
+
+async def resolve_google_result_url(url: str, request_context) -> str | None:
+    """Resolve Google's opaque /goto token without downloading the target file."""
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    is_google_host = hostname == "google.com" or hostname.endswith(".google.com")
+
+    if is_google_host and parsed.path == "/goto":
+        try:
+            response = await request_context.get(
+                url,
+                max_redirects=0,
+                timeout=30000,
+            )
+            if response.status in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location")
+                if location:
+                    return clean_google_url(urljoin(url, location))
+        except Exception as error:
+            print(f"  Could not resolve Google result link: {error}")
+        return None
+
+    return clean_google_url(url)
+
+
 async def extract_file_links(query: str, max_pages: int = 10, delay: int = 3):
 
     file_links = set()
+    query_filetypes = extract_query_filetypes(query)
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        # Keep cookies and challenge clearance between runs. A fresh temporary
+        # browser context on every run makes Google challenge the script more often.
+        profile_dir = Path(__file__).resolve().parent / ".dorkwright-browser"
+        context = await p.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir),
+            headless=False,
             viewport={"width": 1600, "height": 900},
             locale="en-US",
         )
-        page = await context.new_page()
+        page = context.pages[0] if context.pages else await context.new_page()
 
         for page_num in range(max_pages):
             try:
                 # Construct Google search URL
                 start = page_num * 10
-                search_url = f"https://www.google.com/search?q={query}&start={start}"
+                search_url = f"https://www.google.com/search?q={quote_plus(query)}&start={start}"
 
                 print(f"Searching page {page_num + 1}...", flush=True)
                 await page.goto(search_url, wait_until="networkidle", timeout=30000)
@@ -61,58 +137,92 @@ async def extract_file_links(query: str, max_pages: int = 10, delay: int = 3):
                 # Wait a bit for dynamic content
                 await page.wait_for_timeout(2000)
 
-                # Check for CAPTCHA — use URL and visible elements, not raw HTML,
-                # because google included CAPTCHA scripts on every bloody results page.
-                current_url = page.url
-                is_captcha = "/sorry/" in current_url or "google.com/sorry" in current_url
-                if not is_captcha:
-                    # Check for visible CAPTCHA challenge elements
-                    is_captcha = await page.evaluate(
-                        """
-                        () => {
-                            // Actual challenge form (not just a script tag)
-                            if (document.querySelector('form#captcha-form')) return true;
-                            if (document.querySelector('.g-recaptcha')) return true;
-                            if (document.querySelector('[data-sitekey]')) return true;
-                            // Google's "unusual traffic" interstitial
-                            if (document.querySelector('#infoDiv')) return true;
-                            return false;
-                        }
-                        """
-                    )
-                if is_captcha:
-                    print("\n" + "=" * 60)
-                    print("CAPTCHA DETECTED!")
-                    print("Please solve the CAPTCHA in the browser window.")
-                    print("Press ENTER here when done...")
-                    print("=" * 60 + "\n")
-                    input()  # Wait for user to press Enter
-                    await page.wait_for_timeout(2000)
+                # Never parse or paginate a challenge page. Pressing ENTER too
+                # early previously made every subsequent page appear empty.
+                await wait_for_captcha(page)
 
-                # Extract all links from search results
-                links = await page.evaluate(
+                # Extract links together with nearby result text. Google may show
+                # file results whose destination URL has no extension, e.g.
+                # /document_2671 with a visible "PDF" badge in the result card.
+                candidates = await page.evaluate(
                     """
                     () => {
-                        const anchors = document.querySelectorAll('a');
-                        return Array.from(anchors).map(a => a.href);
+                        const resultSelectors = [
+                            'div.g',
+                            'div.MjjYud',
+                            '[data-sokoban-container]',
+                            'div[data-header-feature]'
+                        ];
+
+                        const resultContainerFor = (anchor) => {
+                            for (const selector of resultSelectors) {
+                                const container = anchor.closest(selector);
+                                if (container) return container;
+                            }
+                            return anchor.parentElement;
+                        };
+
+                        return Array.from(document.querySelectorAll('a[href]')).map(a => {
+                            const container = resultContainerFor(a);
+                            return {
+                                href: a.href,
+                                hasHeading: Boolean(a.querySelector('h3')),
+                                anchorText: a.innerText || '',
+                                resultText: container ? (container.innerText || '') : ''
+                            };
+                        });
                     }
                 """
                 )
 
-                # Filter for direct file links
-                for link in links:
-                    if is_file_link(link):
-                        clean_link = clean_google_url(link)
-                        if clean_link:
+                # Filter for direct file links and Google-labeled file results
+                for candidate in candidates:
+                    clean_link = await resolve_google_result_url(
+                        candidate.get("href", ""), context.request
+                    )
+                    if not clean_link:
+                        continue
+
+                    result_text = " ".join(
+                        [
+                            candidate.get("anchorText", ""),
+                            candidate.get("resultText", ""),
+                        ]
+                    )
+
+                    is_google_labeled_file = candidate.get(
+                        "hasHeading"
+                    ) and is_labeled_file_result(result_text, query_filetypes)
+
+                    if is_file_link(clean_link) or is_google_labeled_file:
+                        if clean_link not in file_links:
                             file_links.add(clean_link)
                             print(f"  Found: {clean_link}")
 
-                # Check if there's a "Next" button
+                if not candidates:
+                    print(f"  Google returned no links on {page.url}")
+
+                # Check if there's a "Next" button. Google changes the ID from
+                # time to time, so also recognize a forward /search?start= link.
                 has_next = await page.evaluate(
                     """
                     () => {
-                        const nextButton = document.querySelector('a#pnnext');
-                        return nextButton !== null;
+                        if (document.querySelector(
+                            'a#pnnext, a[aria-label="Next page"], a[aria-label="Next"]'
+                        )) return true;
+
+                        const currentStart = Number(
+                            new URL(location.href).searchParams.get('start') || 0
+                        );
+                        return Array.from(document.querySelectorAll('a[href]')).some(a => {
+                            try {
+                                const url = new URL(a.href, location.href);
+                                return url.pathname === '/search'
+                                    && Number(url.searchParams.get('start')) > currentStart;
+                            } catch (_) {
+                                return false;
+                            }
+                        });
                     }
                 """
                 )
@@ -135,27 +245,92 @@ async def extract_file_links(query: str, max_pages: int = 10, delay: int = 3):
                 print(f"Error on page {page_num + 1}: {e}")
                 continue
 
-        await browser.close()
+        await context.close()
 
     return sorted(list(file_links))
 
 
-def clean_google_url(url: str) -> str:
-    # Google often wraps URLs like: /url?q=https://example.com/file.pdf&sa=...
-    if "/url?q=" in url or "/url?url=" in url:
-        match = re.search(r"[?&](?:q|url)=([^&]+)", url)
-        if match:
-            return unquote(match.group(1))
+def clean_google_url(url: str) -> str | None:
+    """Unwrap a Google result URL and reject Google's own navigation links."""
+    url = url.strip()
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    is_google_host = hostname == "google.com" or hostname.endswith(".google.com")
 
-    # If it's already a direct URL
-    if url.startswith("http"):
-        return url
+    # Parameter order is unstable. Google may put tracking fields before url=.
+    if parsed.path == "/url" and (is_google_host or not hostname):
+        params = parse_qs(parsed.query)
+        target = next(
+            (
+                value
+                for param in ("url", "q")
+                for value in params.get(param, [])
+                if value.startswith(("http://", "https://"))
+            ),
+            None,
+        )
+        if not target:
+            return None
+        url = target
+        parsed = urlparse(url)
+        hostname = (parsed.hostname or "").lower()
+        is_google_host = hostname == "google.com" or hostname.endswith(".google.com")
 
-    return None
+    if parsed.scheme not in {"http", "https"} or not hostname or is_google_host:
+        return None
+
+    # Remove marketing trackers while preserving functional download parameters.
+    query = urlencode(
+        [
+            (name, value)
+            for name, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if not is_tracking_parameter(name)
+        ],
+        doseq=True,
+    )
+
+    # Preserve percent-encoding; unquoting can introduce spaces/reserved characters.
+    # Text-highlight fragments point to the same downloadable file and otherwise
+    # create duplicate entries in the output.
+    return parsed._replace(query=query, fragment="").geturl()
+
+
+def is_tracking_parameter(name: str) -> bool:
+    name = name.lower()
+    return name.startswith("utm_") or name in {
+        "dclid",
+        "fbclid",
+        "gclid",
+        "gbraid",
+        "msclkid",
+        "wbraid",
+    }
+
+
+def extract_query_filetypes(query: str) -> set[str]:
+    return {
+        match.lower()
+        for match in re.findall(r"\bfiletype:([a-z0-9]{2,5})\b", query, re.IGNORECASE)
+    }
+
+
+def is_labeled_file_result(result_text: str, query_filetypes: set[str]) -> bool:
+    #Detect Google result cards that show a visible file type label
+    if not query_filetypes:
+        return False
+
+    text = result_text.lower()
+    for filetype in query_filetypes:
+        # Google file badges appear as a short standalone thing nex to the file link: 
+        # PDF, OFFICE-X, etc. Require token boundaries to avoid matching prose.
+        if re.search(rf"(^|[^a-z0-9]){re.escape(filetype)}([^a-z0-9]|$)", text):
+            return True
+
+    return False
 
 
 def format_size(bytes_size: float) -> str:
-    """Convert bytes to human-readable format"""
+    # Convert bytes to human-readable format
     for unit in ["B", "KB", "MB", "GB", "TB"]:
         if bytes_size < 1024.0:
             return f"{bytes_size:.2f} {unit}"
@@ -164,10 +339,7 @@ def format_size(bytes_size: float) -> str:
 
 
 def sanitize_filename(filename: str) -> str:
-    """
-    Sanitize filename for Windows/Unix compatibility.
-    Removes or replaces invalid characters.
-    """
+    # Sanitize filename for Windows/Unix compatibility + replaces shits
     # Windows forbidden characters: < > : " / \ | ? *
     invalid_chars = '<>:"|?*'
 
